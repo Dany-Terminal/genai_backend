@@ -1,176 +1,127 @@
-from fastapi import APIRouter, UploadFile, File, HTTPException, Form
-from pathlib import Path
-from uuid import uuid4
-from datetime import datetime
-from sqlalchemy.orm import Session
+# agents/resume_parser_agent.py
+
 import json
+from pathlib import Path
+from database.db import get_db_connection
+from pymongo import MongoClient
+import os
+import ollama
 
-from database.db import SessionLocal
-from models.resume import Resume
-from models.job import Job
+class ResumeParserAgent:
 
-from agents.resume_parser_agent import ResumeParserAgent
-from agents.jd_matcher_agent import JDMatcherAgent
+    def __init__(self, mongo_db_name: str = "ai_parser"):
+        self.db_path = Path(__file__).parent.parent / "database" / "recruitment.db"
 
-router = APIRouter()
+        # Mongo setup
+        MONGO_URI = os.getenv("MONGO_URI", "mongodb://localhost:27017")
+        client = MongoClient(MONGO_URI)
+        self.mongo_db = client[mongo_db_name]
 
-# Directory setup
-BASE_DIR = Path(__file__).resolve().parent.parent
+    # ---------------------------------------------------
+    # LLM Resume Parsing (Ollama - Mistral)
+    # ---------------------------------------------------
+    def parse_resume_text(self, text: str, resume_id: int = None):
 
+        prompt = f"""
+Extract structured information from this resume.
 
-# ----------------------------
-# Upload Resume
-# ----------------------------
-@router.post("/upload_resume")
-async def upload_resume(
-    job_id: int = Form(...),
-    file: UploadFile = File(..., description="Upload a PDF resume")
-):
-    if not file.filename.lower().endswith(".pdf"):
-        raise HTTPException(status_code=400, detail="Only PDF files are allowed.")
+Return ONLY valid JSON.
+Do NOT include explanation or text outside JSON.
 
-    db: Session = SessionLocal()
+Extract everything useful like:
+name, email, phone, skills, experience, education,
+projects, certifications, tools, technologies,
+achievements, github, linkedin, location, etc.
 
-    try:
-        # ---------------------------------------------------
-        # Check if job exists
-        # ---------------------------------------------------
-        job = db.query(Job).filter(Job.id == job_id).first()
-        if not job:
-            raise HTTPException(status_code=404, detail="Job not found")
+Resume:
+{text}
+"""
 
-        # ---------------------------------------------------
-        # Job folder path
-        # ---------------------------------------------------
-        job_dir = BASE_DIR / "data" / str(job_id)
+        # DEBUG PROMPT
+        print("\n========== LLM PROMPT ==========\n")
+        print(prompt[:2000])
+        print("\n================================\n")
 
-        # Safety (in case folder missing)
-        job_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            response = ollama.chat(
+                model="mistral",
+                messages=[{"role": "user", "content": prompt}],
+                options={
+                    "temperature": 0,
+                    "format": "json"
+                }
+            )
 
-        # ---------------------------------------------------
-        # Save file inside job folder
-        # ---------------------------------------------------
-        unique_filename = f"{uuid4().hex}_{file.filename}"
-        file_path = job_dir / unique_filename
+            response_text = response["message"]["content"]
 
-        with open(file_path, "wb") as buffer:
-            buffer.write(await file.read())
+            # DEBUG RESPONSE
+            print("\n======= RAW LLM RESPONSE =======\n")
+            print(response_text)
+            print("\n================================\n")
 
-        # ---------------------------------------------------
-        # Store in DB
-        # ---------------------------------------------------
-        resume_entry = Resume(
-            job_id=job_id,
-            file_path=str(file_path),
-            submitted_at=datetime.utcnow()
-        )
+            try:
+                data = json.loads(response_text)
+            except:
+                start = response_text.find("{")
+                end = response_text.rfind("}") + 1
+                if start != -1 and end != -1:
+                    data = json.loads(response_text[start:end])
+                else:
+                    raise ValueError("Invalid JSON from LLM")
 
-        db.add(resume_entry)
-        db.commit()
-        db.refresh(resume_entry)
-
-        return {
-            "message": "Resume uploaded successfully",
-            "resume_id": resume_entry.id,
-            "job_id": job_id,
-            "file_path": str(file_path),
-            "filename": file.filename
-        }
-
-    except Exception as e:
-        db.rollback()
-        raise HTTPException(status_code=500, detail=str(e))
-
-    finally:
-        db.close()
-
-# ----------------------------
-# Submit Job
-# ----------------------------
-@router.post("/submit_job")
-async def submit_job(
-    company_name: str = Form(...),
-    role: str = Form(...),
-    salary_range: int = Form(...),
-    required_skills: str = Form(...),
-    nice_to_have_skills: str = Form(None),
-    description: str = Form(...),
-    employment_type: str = Form(...),
-    experience_required: int = Form(...),
-    location: str = Form(...)
-):
-    db = SessionLocal()
-
-    try:
-        required_skills_list = [s.strip() for s in required_skills.split(",") if s.strip()]
-        nice_to_have_skills_list = (
-            [s.strip() for s in nice_to_have_skills.split(",")] if nice_to_have_skills else []
-        )
-
-        job = Job(
-            company_name=company_name,
-            role=role,
-            salary_range=salary_range,
-            required_skills=json.dumps(required_skills_list),
-            nice_to_have_skills=json.dumps(nice_to_have_skills_list),
-            description=description,
-            employment_type=employment_type,
-            experience_required=experience_required,
-            location=location
-        )
-
-        db.add(job)
-        db.commit()
-        db.refresh(job)
+        except Exception as e:
+            print("LLM parsing failed:", e)
+            data = {}
 
         # ---------------------------------------------------
-        # Create folder for this job
+        # Store FULL LLM output in Mongo
         # ---------------------------------------------------
-        job_dir = BASE_DIR / "data" / str(job.id)
-        job_dir.mkdir(parents=True, exist_ok=True)
+        self.mongo_db.resume_parsing.insert_one({
+            "resume_id": resume_id,
+            "parsed_resume": data
+        })
 
-        return {
-            "message": "Job stored successfully",
-            "job_id": job.id,
-            "folder_created": str(job_dir)
-        }
+        return data
 
-    finally:
-        db.close()
+    # ---------------------------------------------------
+    # Process Resume File
+    # ---------------------------------------------------
+    def process_resume_file(self, file_path: Path, resume_id: int = None):
 
-# ----------------------------
-# Parse Resume (Agent)
-# ----------------------------
-@router.post("/parse_resume/{resume_id}")
-async def parse_resume(resume_id: int):
+        import pdfplumber
 
-    try:
-        agent = ResumeParserAgent()
-        result = agent.parse_resume(resume_id)
+        text = ""
 
-        return {
-            "message": "Resume parsed successfully",
-            "data": result
-        }
+        if file_path.suffix.lower() == ".pdf":
+            with pdfplumber.open(file_path) as pdf:
+                for page in pdf.pages:
+                    page_text = page.extract_text() or ""
+                    text += page_text + "\n"
+        else:
+            text = file_path.read_text()
 
-    except Exception as e:
-        return {"error": str(e)}
+        return self.parse_resume_text(text, resume_id)
 
+    # ---------------------------------------------------
+    # Parse resume by ID from SQL
+    # ---------------------------------------------------
+    def parse_resume(self, resume_id: int):
+        conn = get_db_connection(self.db_path)
+        cursor = conn.cursor()
 
-# ----------------------------
-# Match Candidate with Job
-# ----------------------------
-@router.post("/match_candidate/{resume_id}/{job_id}")
-async def match_candidate(resume_id: int, job_id: int):
+        try:
+            cursor.execute(
+                "SELECT file_path FROM resumes WHERE id=?",
+                (resume_id,)
+            )
+            row = cursor.fetchone()
 
-    try:
-        agent = JDMatcherAgent()
-        result = agent.match(resume_id, job_id)
+            if not row:
+                raise ValueError(f"Resume with id {resume_id} not found")
 
-        return {
-            "message": "Candidate evaluated successfully",
-            "score": result
-        }
+            file_path = Path(row[0])
 
-    except Exception as e:
-        return {"error": str(e)}
+            return self.process_resume_file(file_path, resume_id)
+
+        finally:
+            conn.close()
