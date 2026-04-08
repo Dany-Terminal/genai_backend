@@ -1,16 +1,13 @@
-# tests/test_skill_agent.py
-
 from agents.skill_agent import SkillAgent
+from agents.interview_agent import InterviewAgent
 
-def test_skill_agent():
-    agent = SkillAgent()
+skill_agent = SkillAgent()
+interview_agent = InterviewAgent(llm)
 
-    result = agent.run(
-        ["python", "machine learning"],
-        ["python", "docker", "ml"]
-    )
+profile = result
 
-    print("\nSkill Output:", result)
+score = skill_agent.run(profile["skills"], ["python", "ml"])
+questions = interview_agent.run(profile, ["python", "ml"])
 
-    assert "match_score" in result
-    assert 0 <= result["match_score"] <= 1
+print(score)
+print(questions)

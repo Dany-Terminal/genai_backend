@@ -1,26 +1,42 @@
-from .base_agent import BaseAgent
+# app/agents/interview_agent.py
+
+import json
 
 
-class InterviewAgent(BaseAgent):
+class InterviewAgent:
+
+    def __init__(self, llm):
+        self.llm = llm
+
+    def parse_json(self, response: str):
+        try:
+            return json.loads(response)
+        except:
+            return []
 
     def run(self, profile, job_desc):
 
         prompt = f"""
-        Generate 5 interview questions as a JSON list.
+        Generate 5 interview questions.
 
-        Profile: {profile}
-        Job: {job_desc}
+        Profile:
+        {profile}
+
+        Job Description:
+        {job_desc}
+
+        Return JSON list only.
         """
 
-        response = self.safe_llm_call(prompt)
+        response = self.llm.run(prompt)
 
         questions = self.parse_json(response)
 
         if not questions:
             questions = [
                 "Explain your projects",
-                "What is REST API?",
-                "Explain overfitting"
+                "What is overfitting?",
+                "Explain REST API"
             ]
 
         return questions

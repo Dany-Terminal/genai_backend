@@ -9,7 +9,7 @@ from database.db import SessionLocal
 from models.resume import Resume
 from models.job import Job
 
-from agents.resume_parser_agent import ResumeParserAgent
+from agents.report_agent import ResumeParserAgent
 from agents.jd_matcher_agent import JDMatcherAgent
 
 router = APIRouter()
