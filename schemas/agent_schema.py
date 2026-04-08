@@ -9,3 +9,7 @@ class ResumeSchema(BaseModel):
     skills: List[str]
     experience: int
     education: str
+
+class SkillMatchSchema(BaseModel):
+    match_score: float
+    missing_skills: List[str] = []
